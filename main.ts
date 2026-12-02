@@ -40,6 +40,12 @@ function gridText(puzzle, grid) {
   return out.join('\n') + '\n';
 }
 
+
+function writeSol(it) {
+  mkdirSync(join(O, it.id), { recursive: true });
+  writeFileSync(join(O, it.id, 'solution.txt'), gridText(it.puzzle, it.grid));
+}
+
 const CDCL_OPTS = {
   varDecay: 0.88,
   clauseDecay: 0.999,
@@ -70,6 +76,7 @@ for (const id of ids) {
   const solved = ls.status === 'solved' && verify(puzzle, grid);
   items.push({ id, puzzle, size, grid, solved });
 }
+for (const it of items) writeSol(it);
 
 // 2) Solve remaining small/medium puzzles (size <= 2500), smallest first
 const mediumQueue = items
@@ -90,6 +97,7 @@ for (const it of mediumQueue) {
     if (verify(it.puzzle, sol)) {
       it.grid = sol;
       it.solved = true;
+      writeSol(it);
     }
   }
 }
@@ -122,6 +130,7 @@ while (propPool > 0 && largeQueue.some((e) => !e.it.solved && !e.dead)) {
       if (verify(entry.it.puzzle, sol)) {
         entry.it.grid = sol;
         entry.it.solved = true;
+        writeSol(entry.it);
       } else {
         entry.dead = true;
       }
