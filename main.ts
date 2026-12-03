@@ -1,11 +1,14 @@
-// Nonogram solver entry: DP line solver + direct 2/3-CNF order encoding
-// + pure-JS CDCL SAT solver with progressive propagation budgeting.
-// 100% deterministic: budgeted by propagations, zero wall-clock or Math.random.
+// Nonogram solver entry: loopy belief propagation + decimation, finished by
+// pure-JS CDCL SAT (direct 2/3-CNF order encoding). Wrong decimation fixes
+// are recovered by a CDCL-verified downward scan over decimation levels.
+// 100% deterministic: budgeted by propagations, fixed BP sweeps/thresholds,
+// zero wall-clock or Math.random.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   EMPTY, FILLED, UNKNOWN,
-  makePuzzle, lineSolve, verify, encodePuzzle, createCDCLSolver
+  makePuzzle, lineSolve, verify, encodePuzzle, createCDCLSolver,
+  bpDecimateLevels,
 } from './solver.mjs';
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -40,12 +43,6 @@ function gridText(puzzle, grid) {
   return out.join('\n') + '\n';
 }
 
-
-function writeSol(it) {
-  mkdirSync(join(O, it.id), { recursive: true });
-  writeFileSync(join(O, it.id, 'solution.txt'), gridText(it.puzzle, it.grid));
-}
-
 const CDCL_OPTS = {
   varDecay: 0.88,
   clauseDecay: 0.999,
@@ -59,15 +56,20 @@ const CDCL_OPTS = {
 };
 
 // Total propagation budget across all 10 puzzles (deterministic work metric).
-// Measured ~2.2-2.6M props/sec on 60-70 puzzles -> 90M props runs in ~35-42s.
 let propPool = 90_000_000;
-const MEDIUM_CAP = 15_000_000;
+const FIRST_SLICE = 5_000_000;
 const ROUND_STEPS = [3_000_000, 5_000_000, 8_000_000, 12_000_000, 16_000_000, 24_000_000];
+// Correction budgets.
+const CHECK_CAP = 3_000_000; // first slice per level check
+const CHECK_EXT = 5_000_000; // one resumable extension per indecisive check
+const SCAN_CAP = 15_000_000; // total scan budget per puzzle
+const PER_PUZZLE_CAP = 15_000_000; // total CDCL props per puzzle, all phases
 
 const ids = readdirSync(I).sort();
 const items = [];
 
-// 1) Read all puzzles and run cheap DP line solving
+// 1) Read all puzzles and run cheap DP line solving; write initial answers
+// immediately so every instance is answered in format even on a timeout.
 for (const id of ids) {
   const puzzle = readPuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
   const size = puzzle.width * puzzle.height;
@@ -76,74 +78,154 @@ for (const id of ids) {
   const solved = ls.status === 'solved' && verify(puzzle, grid);
   items.push({ id, puzzle, size, grid, solved });
 }
-for (const it of items) writeSol(it);
 
-// 2) Solve remaining small/medium puzzles (size <= 2500), smallest first
-const mediumQueue = items
-  .filter((it) => !it.solved && it.size <= 2500)
-  .sort((a, b) => a.size - b.size || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-
-for (const it of mediumQueue) {
-  if (propPool <= 0) break;
-  const enc = encodePuzzle(it.puzzle, it.grid);
-  if (!enc) continue;
-  const cdcl = createCDCLSolver(enc, CDCL_OPTS);
-  const budget = Math.min(MEDIUM_CAP, propPool);
-  const res = cdcl.solve(budget);
-  propPool -= res.propagations;
-  if (res.status === 'sat') {
-    const sol = new Int8Array(it.size);
-    for (let i = 0; i < it.size; i++) sol[i] = res.model[i] === 1 ? FILLED : EMPTY;
-    if (verify(it.puzzle, sol)) {
-      it.grid = sol;
-      it.solved = true;
-      writeSol(it);
-    }
-  }
-}
-
-// 3) Progressive resumable CDCL rounds on remaining large puzzles (smallest nVars first)
-const largeQueue = [];
-for (const it of items) {
-  if (it.solved) continue;
-  const enc = encodePuzzle(it.puzzle, it.grid);
-  if (!enc) continue;
-  largeQueue.push({ it, nVars: enc.nVars, cdcl: createCDCLSolver(enc, CDCL_OPTS), prevProps: 0 });
-}
-largeQueue.sort((a, b) => a.nVars - b.nVars || (a.it.id < b.it.id ? -1 : a.it.id > b.it.id ? 1 : 0));
-
-let roundIdx = 0;
-while (propPool > 0 && largeQueue.some((e) => !e.it.solved && !e.dead)) {
-  const step = ROUND_STEPS[Math.min(roundIdx, ROUND_STEPS.length - 1)];
-  roundIdx++;
-  for (const entry of largeQueue) {
-    if (propPool <= 0) break;
-    if (entry.it.solved || entry.dead) continue;
-    const budget = Math.min(step, propPool);
-    const res = entry.cdcl.solve(budget);
-    const used = res.propagations - entry.prevProps;
-    entry.prevProps = res.propagations;
-    propPool -= used;
-    if (res.status === 'sat') {
-      const sol = new Int8Array(entry.it.size);
-      for (let i = 0; i < entry.it.size; i++) sol[i] = res.model[i] === 1 ? FILLED : EMPTY;
-      if (verify(entry.it.puzzle, sol)) {
-        entry.it.grid = sol;
-        entry.it.solved = true;
-        writeSol(entry.it);
-      } else {
-        entry.dead = true;
-      }
-      entry.cdcl = null;
-    } else if (res.status === 'unsat') {
-      entry.dead = true;
-      entry.cdcl = null;
-    }
-  }
-}
-
-// 4) Write solutions in sorted instance order
-for (const it of items) {
+function writeSol(it) {
   mkdirSync(join(O, it.id), { recursive: true });
   writeFileSync(join(O, it.id, 'solution.txt'), gridText(it.puzzle, it.grid));
 }
+for (const it of items) writeSol(it);
+
+// 2) BP-decimate every unsolved puzzle; keep per-level grids + final beliefs.
+const entries = [];
+for (const it of items) {
+  if (it.solved) continue;
+  const dec = bpDecimateLevels(it.puzzle, it.grid);
+  if (dec.solved && verify(it.puzzle, it.grid)) {
+    it.solved = true;
+    writeSol(it);
+    continue;
+  }
+  entries.push({
+    it,
+    levels: dec.levels,
+    belief: dec.belief,
+    level: dec.levels.length - 1,
+    solver: null,
+    prevProps: 0,
+    spent: 0,
+    dead: false,
+    nVars: 0,
+  });
+}
+
+function applyBeliefPhases(enc, e, grid) {
+  if (!e.belief) return;
+  const N = e.it.size;
+  for (let i = 0; i < N; i++) {
+    if (grid[i] === UNKNOWN) enc.initPhases[i] = e.belief[i] >= 0.5 ? 1 : 0;
+  }
+}
+
+function modelToGrid(e, model) {
+  const sol = new Int8Array(e.it.size);
+  for (let i = 0; i < e.it.size; i++) sol[i] = model[i] === 1 ? FILLED : EMPTY;
+  return sol;
+}
+
+function markSolved(e, model) {
+  const sol = modelToGrid(e, model);
+  if (!verify(e.it.puzzle, sol)) return false;
+  e.it.grid = sol;
+  e.it.solved = true;
+  e.solver = null;
+  writeSol(e.it);
+  return true;
+}
+
+// Check one decimation level for satisfiability, with one resumable
+// extension if the first slice is indecisive. Returns {status, props} and
+// the model on sat. Charges the entry's spent budget and the global pool.
+function checkLevel(e, level, scanLeft) {
+  const grid = e.levels[level];
+  const enc = encodePuzzle(e.it.puzzle, grid);
+  if (!enc) return { status: 'unsat', props: 0, model: null };
+  if (e.level > 0) applyBeliefPhases(enc, e, grid);
+  const cdcl = createCDCLSolver(enc, CDCL_OPTS);
+  const cap = Math.min(CHECK_CAP, scanLeft, propPool, PER_PUZZLE_CAP - e.spent);
+  let res = cdcl.solve(cap);
+  let props = res.propagations;
+  if (res.status === 'budget' && props < CHECK_CAP + CHECK_EXT) {
+    const ext = Math.min(CHECK_EXT, scanLeft - props, propPool - props, PER_PUZZLE_CAP - e.spent - props);
+    if (ext > 0) {
+      res = cdcl.solve(ext);
+      props = res.propagations;
+    }
+  }
+  e.spent += props;
+  propPool -= props;
+  return { status: res.status, props, model: res.status === 'sat' ? res.model : null };
+}
+
+// Recovery after an unsat proof at the current decimation level: scan levels
+// downward from the top. Unsat proofs near the top are cheap (heavily
+// decimated grids); the first sat level found yields a full solution.
+// On abort (indecisive check or scan budget spent) fall back to the
+// post-lineSolve grid (level 0).
+function correct(e) {
+  let scanProps = 0;
+  for (let level = e.level - 1; level >= 1; level--) {
+    if (scanProps >= SCAN_CAP || propPool <= 0 || e.spent >= PER_PUZZLE_CAP) break;
+    const c = checkLevel(e, level, SCAN_CAP - scanProps);
+    scanProps += c.props;
+    if (c.status === 'sat') {
+      if (markSolved(e, c.model)) return true;
+      e.level = 0;
+      e.solver = null;
+      return false;
+    }
+    if (c.status !== 'unsat') break; // budget: indecisive, abort scan
+  }
+  e.level = 0;
+  e.solver = null;
+  return false;
+}
+
+// One CDCL attempt on the entry's current decimation level.
+function attempt(e, budget) {
+  if (e.it.solved || e.dead || propPool <= 0 || e.spent >= PER_PUZZLE_CAP) {
+    if (e.spent >= PER_PUZZLE_CAP) e.dead = true;
+    return;
+  }
+  if (!e.solver) {
+    const grid = e.levels[e.level];
+    const enc = encodePuzzle(e.it.puzzle, grid);
+    if (!enc) { e.dead = true; return; }
+    if (e.level > 0) applyBeliefPhases(enc, e, grid);
+    e.solver = createCDCLSolver(enc, CDCL_OPTS);
+    e.prevProps = 0;
+    e.nVars = enc.nVars;
+  }
+  const slice = Math.min(budget, propPool, PER_PUZZLE_CAP - e.spent);
+  const res = e.solver.solve(slice);
+  const used = res.propagations - e.prevProps;
+  e.prevProps = res.propagations;
+  e.spent += used;
+  propPool -= used;
+  if (res.status === 'sat') {
+    if (!markSolved(e, res.model)) e.dead = true;
+  } else if (res.status === 'unsat') {
+    e.solver = null;
+    if (e.level > 0) correct(e);
+    else e.dead = true;
+  }
+  // 'budget': keep the resumable solver for a later round.
+}
+
+// 3) First pass: one slice on each decimated grid, smallest puzzle first.
+entries.sort((a, b) => a.it.size - b.it.size || (a.it.id < b.it.id ? -1 : a.it.id > b.it.id ? 1 : 0));
+for (const e of entries) attempt(e, FIRST_SLICE);
+
+// 4) Progressive resumable CDCL rounds on the rest (smallest nVars first).
+entries.sort((a, b) => (a.nVars || 1e9) - (b.nVars || 1e9) || (a.it.id < b.it.id ? -1 : a.it.id > b.it.id ? 1 : 0));
+let roundIdx = 0;
+while (propPool > 0 && entries.some((e) => !e.it.solved && !e.dead)) {
+  const step = ROUND_STEPS[Math.min(roundIdx, ROUND_STEPS.length - 1)];
+  roundIdx++;
+  for (const e of entries) {
+    if (propPool <= 0) break;
+    attempt(e, step);
+  }
+}
+
+// 5) Final write of all solutions.
+for (const it of items) writeSol(it);

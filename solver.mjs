@@ -1167,3 +1167,232 @@ export function solvePuzzle(puzzle, known = null, propBudget = Infinity, opts = 
   for (let i = 0; i < enc.nCells; i++) grid[i] = res.model[i] === 1 ? FILLED : EMPTY;
   return { status: 'sat', grid, ...meta };
 }
+
+// ---------- Loopy Belief Propagation + Decimation ----------
+// Placement-factor-graph BP: each row/column is a factor over its cells.
+// Factor->cell messages are weighted line marginals (bpmarg DP) with the
+// cell's own prior divided out (extrinsic messages), damped, iterated to
+// convergence. Combined belief = normalized product of row/col messages.
+// Decimation fixes the most-confident cells in batches, re-runs lineSolve,
+// and repeats. Deterministic: fixed sweep counts, fixed thresholds, ties
+// broken by cell index. No randomness, no wall-clock use.
+
+// Weighted per-line marginals: placement weights from per-cell priors u.
+// line values: 0 unknown, 1 filled, 2 empty. out: Float64Array(L).
+export function makeScratchW(maxL = 80, maxK = 48) {
+  return {
+    pe: new Int32Array(maxL + 1),
+    pf: new Int32Array(maxL + 1),
+    fwd: new Float64Array((maxK + 1) * (maxL + 1)),
+    bwd: new Float64Array((maxK + 1) * (maxL + 2)),
+    diff: new Float64Array(maxL + 1),
+    pp: new Float64Array(maxL + 1),
+    qp: new Float64Array(maxL + 1),
+    sp: new Float64Array(maxL + 1),
+  };
+}
+
+export function lineMarginalsW(line, clue, u, out, S) {
+  const L = line.length, k = clue.length;
+  const { pe, pf, fwd, bwd, diff, pp, qp, sp } = S;
+  pe[0] = 0; pf[0] = 0;
+  for (let i = 0; i < L; i++) {
+    pe[i + 1] = pe[i] + (line[i] === 2 ? 1 : 0);
+    pf[i + 1] = pf[i] + (line[i] === 1 ? 1 : 0);
+  }
+  pp[0] = 1; qp[0] = 1;
+  for (let i = 0; i < L; i++) {
+    const ui = u ? u[i] : 0.5;
+    pp[i + 1] = pp[i] * ui;
+    qp[i + 1] = qp[i] * (1 - ui);
+  }
+  sp[L] = 1;
+  for (let i = L - 1; i >= 0; i--) sp[i] = sp[i + 1] * (1 - (u ? u[i] : 0.5));
+  const noEmpty = (a, b) => pe[b] - pe[a] === 0;
+  const noFilled = (a, b) => pf[b] - pf[a] === 0;
+  const W1 = L + 1, W2 = L + 2;
+  for (let i = 0; i <= L; i++) fwd[i] = noFilled(0, i) ? qp[i] : 0;
+  for (let j = 1; j <= k; j++) fwd[j * W1] = 0;
+  for (let j = 0; j < k; j++) bwd[j * W2 + L] = 0;
+  for (let j = 1; j <= k; j++) {
+    const len = clue[j - 1];
+    const base = j * W1, prev = (j - 1) * W1;
+    for (let i = 1; i <= L; i++) {
+      let v = 0;
+      if (line[i - 1] !== 1) v += fwd[base + i - 1] * (1 - (u ? u[i - 1] : 0.5));
+      const s = i - len;
+      if (s >= 0 && noEmpty(s, i)) {
+        const bw = pp[i] / pp[s];
+        if (j === 1) v += fwd[s] * bw;
+        else if (s >= 1 && line[s - 1] !== 1) v += fwd[prev + s - 1] * (1 - (u ? u[s - 1] : 0.5)) * bw;
+      }
+      fwd[base + i] = v;
+    }
+  }
+  const total = fwd[k * W1 + L];
+  for (let i = 0; i <= L; i++) bwd[k * W2 + i] = noFilled(i, L) ? sp[i] : 0;
+  for (let j = k - 1; j >= 0; j--) {
+    const len = clue[j];
+    const base = j * W2, next = (j + 1) * W2;
+    for (let i = L - 1; i >= 0; i--) {
+      let v = 0;
+      if (line[i] !== 1) v += bwd[base + i + 1] * (1 - (u ? u[i] : 0.5));
+      const e = i + len;
+      if (e <= L && noEmpty(i, e)) {
+        const bw = pp[e] / pp[i];
+        if (j === k - 1) v += bwd[k * W2 + e] * bw;
+        else if (e < L && line[e] !== 1) v += bwd[next + e + 1] * (1 - (u ? u[e] : 0.5)) * bw;
+      }
+      bwd[base + i] = v;
+    }
+  }
+  for (let c = 0; c < L; c++) out[c] = 0;
+  if (total <= 0) return 0;
+  for (let j = 0; j < k; j++) {
+    const len = clue[j];
+    for (let c = 0; c <= L; c++) diff[c] = 0;
+    for (let s = 0; s + len <= L; s++) {
+      if (!noEmpty(s, s + len)) continue;
+      let left;
+      if (j === 0) left = fwd[s];
+      else left = (s >= 1 && line[s - 1] !== 1) ? fwd[j * W1 + s - 1] * (1 - (u ? u[s - 1] : 0.5)) : 0;
+      if (left === 0) continue;
+      const e = s + len;
+      let right;
+      if (j === k - 1) right = bwd[k * W2 + e];
+      else right = (e < L && line[e] !== 1) ? bwd[(j + 1) * W2 + e + 1] * (1 - (u ? u[e] : 0.5)) : 0;
+      if (right === 0) continue;
+      const w = left * (pp[e] / pp[s]) * right;
+      diff[s] += w;
+      diff[e] -= w;
+    }
+    let run = 0;
+    for (let c = 0; c < L; c++) { run += diff[c]; out[c] += run; }
+  }
+  for (let c = 0; c < L; c++) out[c] /= total;
+  return total;
+}
+
+const bpClamp = (v) => (v < 1e-3 ? 1e-3 : v > 1 - 1e-3 ? 1 - 1e-3 : v);
+
+// One BP run on the current grid. state holds warm-start messages + scratch.
+// Returns { belief, sweeps, maxDelta, contradiction }.
+export function bpRun(puzzle, grid, state, opts = {}) {
+  const { width: W, height: H, rows, cols } = puzzle;
+  const N = W * H;
+  const maxSweeps = opts.maxSweeps ?? 30;
+  const alpha = opts.alpha ?? 0.6;
+  const tol = opts.tol ?? 1e-4;
+  let { rowMsg, colMsg } = state;
+  if (!rowMsg) {
+    rowMsg = new Float64Array(N).fill(0.5);
+    colMsg = new Float64Array(N).fill(0.5);
+    state.rowMsg = rowMsg;
+    state.colMsg = colMsg;
+  }
+  const S = state.scratch ?? (state.scratch = makeScratchW(Math.max(W, H) + 2, 48));
+  const u = new Float64Array(Math.max(W, H));
+  const post = new Float64Array(Math.max(W, H));
+  const line = new Int8Array(Math.max(W, H));
+  let sweeps = 0, maxDelta = Infinity;
+  for (let s = 0; s < maxSweeps && maxDelta > tol; s++) {
+    sweeps = s + 1;
+    maxDelta = 0;
+    for (let y = 0; y < H; y++) {
+      const base = y * W;
+      for (let x = 0; x < W; x++) { line[x] = grid[base + x]; u[x] = bpClamp(colMsg[base + x]); }
+      const tot = lineMarginalsW(line.subarray(0, W), rows[y], u.subarray(0, W), post.subarray(0, W), S);
+      if (tot <= 0) return { belief: null, sweeps, maxDelta, contradiction: true };
+      for (let x = 0; x < W; x++) {
+        const i = base + x;
+        if (grid[i] !== UNKNOWN) { rowMsg[i] = grid[i] === FILLED ? 1 : 0; continue; }
+        const p = post[x], uu = u[x];
+        const a = p / uu, b = (1 - p) / (1 - uu);
+        let e = a + b > 0 ? a / (a + b) : 0.5;
+        e = bpClamp(e);
+        const nv = (1 - alpha) * rowMsg[i] + alpha * e;
+        const d = Math.abs(nv - rowMsg[i]);
+        if (d > maxDelta) maxDelta = d;
+        rowMsg[i] = nv;
+      }
+    }
+    for (let x = 0; x < W; x++) {
+      for (let y = 0; y < H; y++) { line[y] = grid[y * W + x]; u[y] = bpClamp(rowMsg[y * W + x]); }
+      const tot = lineMarginalsW(line.subarray(0, H), cols[x], u.subarray(0, H), post.subarray(0, H), S);
+      if (tot <= 0) return { belief: null, sweeps, maxDelta, contradiction: true };
+      for (let y = 0; y < H; y++) {
+        const i = y * W + x;
+        if (grid[i] !== UNKNOWN) { colMsg[i] = grid[i] === FILLED ? 1 : 0; continue; }
+        const p = post[y], uu = u[y];
+        const a = p / uu, b = (1 - p) / (1 - uu);
+        let e = a + b > 0 ? a / (a + b) : 0.5;
+        e = bpClamp(e);
+        const nv = (1 - alpha) * colMsg[i] + alpha * e;
+        const d = Math.abs(nv - colMsg[i]);
+        if (d > maxDelta) maxDelta = d;
+        colMsg[i] = nv;
+      }
+    }
+  }
+  const belief = new Float64Array(N);
+  for (let i = 0; i < N; i++) {
+    if (grid[i] !== UNKNOWN) { belief[i] = grid[i] === FILLED ? 1 : 0; continue; }
+    const a = rowMsg[i], b = colMsg[i];
+    const num = a * b, den = num + (1 - a) * (1 - b);
+    belief[i] = den > 0 ? num / den : 0.5;
+  }
+  return { belief, sweeps, maxDelta, contradiction: false };
+}
+
+// BP decimation loop. Mutates grid. Records a snapshot after each round.
+// levels[0] = grid on entry (post-lineSolve); levels[r] = grid after round r.
+// Returns { levels, belief, solved, rounds, stalled, contradicted }.
+export function bpDecimateLevels(puzzle, grid, opts = {}) {
+  const { width: W, height: H } = puzzle;
+  const N = W * H;
+  const tau = opts.tau ?? 0.9999;
+  const maxRounds = opts.maxRounds ?? 30;
+  const batchFrac = opts.batchFrac ?? 0.05;
+  const state = {};
+  const levels = [grid.slice()];
+  const order = new Int32Array(N);
+  let rounds = 0, stalled = false, contradicted = false;
+  let belief = null;
+  for (;;) {
+    if (rounds >= maxRounds) break;
+    const r = bpRun(puzzle, grid, state, { maxSweeps: rounds === 0 ? 20 : 10, alpha: 0.6 });
+    if (r.contradiction || !r.belief) { contradicted = true; break; }
+    belief = r.belief;
+    let n = 0;
+    for (let i = 0; i < N; i++) if (grid[i] === UNKNOWN) order[n++] = i;
+    if (n === 0) break;
+    order.subarray(0, n).sort((a, b) => {
+      const ca = Math.abs(belief[a] - 0.5), cb = Math.abs(belief[b] - 0.5);
+      return cb - ca || a - b;
+    });
+    const cap = Math.max(1, Math.floor(n * batchFrac));
+    let batch = 0;
+    while (batch < n && batch < cap && Math.abs(belief[order[batch]] - 0.5) >= tau - 0.5) batch++;
+    if (batch === 0) { stalled = true; break; }
+    rounds++;
+    const checkpoint = grid.slice();
+    for (let k = 0; k < batch; k++) {
+      const i = order[k];
+      grid[i] = belief[i] >= 0.5 ? FILLED : EMPTY;
+    }
+    const ls = lineSolve(puzzle, grid, 100000);
+    if (ls.status === 'contradiction') {
+      grid.set(checkpoint);
+      const i = order[0];
+      grid[i] = belief[i] >= 0.5 ? FILLED : EMPTY;
+      const ls2 = lineSolve(puzzle, grid, 100000);
+      if (ls2.status === 'contradiction') { grid.set(checkpoint); contradicted = true; break; }
+      levels.push(grid.slice());
+      if (ls2.status === 'solved') return { levels, belief, solved: true, rounds, stalled: false, contradicted: false };
+    } else {
+      levels.push(grid.slice());
+      if (ls.status === 'solved') return { levels, belief, solved: true, rounds, stalled: false, contradicted: false };
+    }
+  }
+  return { levels, belief, solved: false, rounds, stalled, contradicted };
+}
